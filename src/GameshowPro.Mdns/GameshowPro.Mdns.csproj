@@ -53,8 +53,7 @@
     <None Include="..\..\readme.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 	<ItemGroup>
-    <!-- Pin transitive dependencies from GameshowPro.Common without changing that package. -->
-    <PackageReference Include="MessagePack" Version="4.1.1" />
+    <!-- Common owns its MessagePack dependency. Forcing v4 here breaks consumers compiled against v3. -->
     <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
     <PackageReference Include="Microsoft.NET.StringTools" Version="18.13.1" />
     <PackageReference Include="Nerdbank.GitVersioning" Version="3.10.94">
