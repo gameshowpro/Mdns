@@ -91,6 +91,9 @@ public class AdvertisedService : IAsyncDisposable
 
     public string? Failure => _registration?.Failure ?? Volatile.Read(ref _failure);
 
+    /// <summary>Socket problems on selected interfaces, even when publication is still working on others.</summary>
+    public string? InterfaceProblem => Volatile.Read(ref _registration)?.InterfaceProblem;
+
     /// <summary>Starts publication; repeated calls while active share the same registration.</summary>
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {

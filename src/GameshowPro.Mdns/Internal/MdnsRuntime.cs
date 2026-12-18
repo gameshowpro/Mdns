@@ -18,6 +18,12 @@ internal sealed class MdnsRegistration : IAsyncDisposable
     internal CancellationTokenSource Stop { get; } = new();
     internal Dictionary<string, ImmutableArray<DnsRecord>> Advertised { get; } = new(StringComparer.Ordinal);
     public string? Failure { get; internal set; }
+    private volatile string? _interfaceProblem;
+    internal string? InterfaceProblem
+    {
+        get => _interfaceProblem;
+        set => _interfaceProblem = value;
+    }
     public ValueTask DisposeAsync() => MdnsRuntime.RemoveAsync(this);
 }
 
@@ -52,33 +58,30 @@ internal static class MdnsRuntime
     private static readonly TimeSpan s_transmissionLifetime = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_conflictCooldown = TimeSpan.FromSeconds(10);
     private sealed record Transmission(byte[] Source, byte[] Datagram, DateTimeOffset Sent);
-    private static Socket? s_receive4, s_receive6;
+    private static Receiver? s_receive4, s_receive6;
+    private static long s_receiverGeneration;
+    private static MdnsAddress[] s_available = [];
+    private static Action<Socket, MdnsAddress, SocketOptionName>? s_testMembership;
+    private static Action<MdnsAddress>? s_testBind;
+    private static readonly MdnsIncidentLog s_incidents = new(() => s_now());
+
+    private sealed class Receiver(Socket socket, long generation, MdnsMemberships memberships)
+    {
+        internal Socket Socket { get; } = socket;
+        internal long Generation { get; } = generation;
+        internal MdnsMemberships Memberships { get; } = memberships;
+        internal DateTimeOffset NextRebuild { get; set; }
+        internal int RebuildFailures { get; set; }
+        internal MdnsAddress? RebuildTarget { get; set; }
+        internal bool ReceiveProblem { get; set; }
+    }
     private static CancellationTokenSource? s_stop;
     private static Task? s_maintenance;
     private static long s_generation;
     private static long s_runtimeGeneration;
-    private static readonly Action<ILogger, IPAddress, Exception?> s_logInterfaceUnavailable =
-        LoggerMessage.Define<IPAddress>(LogLevel.Warning, new EventId(1, nameof(s_logInterfaceUnavailable)),
-            "mDNS interface {Address} is unavailable");
-    private static readonly Action<ILogger, IPAddress, Exception?> s_logAddressNotReadyForBind =
-        LoggerMessage.Define<IPAddress>(LogLevel.Debug, new EventId(7, nameof(s_logAddressNotReadyForBind)),
-            "mDNS address {Address} is not ready for socket binding");
-    private static readonly Action<ILogger, AddressFamily, Exception?> s_logReceiveFailure =
-        LoggerMessage.Define<AddressFamily>(LogLevel.Warning, new EventId(2, nameof(s_logReceiveFailure)),
-            "mDNS receive failed on {Family}");
-    private static readonly Action<ILogger, AddressFamily, Exception?> s_logBrowseReceiveFailure =
-        LoggerMessage.Define<AddressFamily>(LogLevel.Warning, new EventId(3, nameof(s_logBrowseReceiveFailure)),
-            "mDNS browse receive failed on {Family}");
     private static readonly Action<ILogger, Exception?> s_logBrowseCallbackFailure =
         LoggerMessage.Define(LogLevel.Warning, new EventId(4, nameof(s_logBrowseCallbackFailure)),
             "mDNS browse callback failed");
-    private static readonly Action<ILogger, IPAddress, Exception?> s_logSendFailure =
-        LoggerMessage.Define<IPAddress>(LogLevel.Warning, new EventId(5, nameof(s_logSendFailure)),
-            "mDNS send failed on {Address}");
-    private static readonly Action<ILogger, IPAddress, Exception?> s_logBrowseSendFailure =
-        LoggerMessage.Define<IPAddress>(LogLevel.Warning, new EventId(6, nameof(s_logBrowseSendFailure)),
-            "mDNS browse query send failed on {Address}");
-
     public static async Task<MdnsRegistration> RegisterAsync(MdnsPublication publication, MdnsScope scope,
         ILogger logger, CancellationToken cancellationToken = default)
     {
@@ -269,7 +272,9 @@ internal static class MdnsRuntime
 
             s_channels.Clear();
             s_transmissions.Clear();
-            s_receive4?.Dispose(); s_receive6?.Dispose();
+            s_receive4?.Socket.Dispose(); s_receive6?.Socket.Dispose();
+            s_available = [];
+            s_incidents.Clear();
             s_receive4 = s_receive6 = null;
             s_stop = null;
             tasks = [.. s_backgroundTasks];
@@ -306,42 +311,153 @@ internal static class MdnsRuntime
         long generation = ++s_runtimeGeneration;
         s_stop = new CancellationTokenSource();
         if (s_testAddresses is not null) { return; }
-        s_receive4 = OpenReceiver(AddressFamily.InterNetwork);
-        s_receive6 = OpenReceiver(AddressFamily.InterNetworkV6);
-        if (s_receive4 is not null)
-        {
-            Track(ReceiveLoop(s_receive4, generation, s_stop.Token));
-        }
-
-        if (s_receive6 is not null)
-        {
-            Track(ReceiveLoop(s_receive6, generation, s_stop.Token));
-        }
-
         s_maintenance = Maintenance(generation, s_stop.Token);
         Track(s_maintenance);
     }
 
-    private static Socket? OpenReceiver(AddressFamily family)
+    private static Receiver OpenReceiver(AddressFamily family)
     {
-        Socket? socket = null;
+        Socket socket = new(family, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            socket = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
-            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            socket.SetSocketOption(family == AddressFamily.InterNetwork ? SocketOptionLevel.IP : SocketOptionLevel.IPv6,
-                SocketOptionName.PacketInformation, true);
-            socket.SetSocketOption(family == AddressFamily.InterNetwork ? SocketOptionLevel.IP : SocketOptionLevel.IPv6,
-                SocketOptionName.MulticastLoopback, true);
-            if (family == AddressFamily.InterNetworkV6)
+            if (s_testMembership is null)
             {
-                socket.DualMode = false;
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                SocketOptionLevel level = family == AddressFamily.InterNetwork ? SocketOptionLevel.IP : SocketOptionLevel.IPv6;
+                socket.SetSocketOption(level, SocketOptionName.PacketInformation, true);
+                socket.SetSocketOption(level, SocketOptionName.MulticastLoopback, true);
+                if (family == AddressFamily.InterNetworkV6)
+                {
+                    socket.DualMode = false;
+                }
+
+                socket.Bind(new IPEndPoint(family == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 5353));
             }
 
-            socket.Bind(new IPEndPoint(family == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 5353));
-            return socket;
+            // Windows accepts the interface index in the IPv4 membership's interface
+            // field. Other platforms keep using the portable IPv4 address form.
+            bool indexBased = family == AddressFamily.InterNetworkV6 || OperatingSystem.IsWindows();
+            return new(socket, ++s_receiverGeneration, new(indexBased, (endpoint, operation) =>
+            {
+                if (s_testMembership is { } test) { test(socket, endpoint, operation); }
+                else { MdnsMemberships.SetSocketMembership(socket, endpoint, operation, indexBased); }
+            }));
         }
-        catch (Exception) { socket?.Dispose(); return null; }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private static void StartReceiver(Receiver receiver)
+    {
+        if (s_testAddresses is null)
+        {
+            Track(ReceiveLoop(receiver.Socket, s_runtimeGeneration, s_stop!.Token));
+        }
+    }
+
+    private static Receiver? ReconcileReceiver(Receiver? receiver, AddressFamily family, MdnsAddress[] desired)
+    {
+        if (receiver is null)
+        {
+            if (desired.Length == 0) { return null; }
+            try { receiver = OpenReceiver(family); }
+            catch (Exception exception) when (MdnsMemberships.IsSocketOperationException(exception))
+            {
+                foreach (MdnsAddress endpoint in desired.DistinctBy(address => address.InterfaceIndex))
+                {
+                    ReportSocketOperation(endpoint, null, "receiver bind", 0, 0, exception);
+                }
+                return null;
+            }
+
+            foreach (MdnsAddress endpoint in desired.DistinctBy(address => address.InterfaceIndex))
+            {
+                ReportSocketOperation(endpoint, null, "receiver bind", receiver.Generation, 0, null);
+            }
+            StartReceiver(receiver);
+        }
+
+        long generation = receiver.Generation;
+        MdnsAddress? unresolved = receiver.Memberships.Reconcile(desired, (endpoint, other, operation, count, error) =>
+            ReportSocketOperation(endpoint, other, operation, generation, count, error));
+        if (desired.Length == 0 && receiver.Memberships.NeedsCompaction)
+        {
+            receiver.Socket.Dispose();
+            return null;
+        }
+        if (unresolved is null && !receiver.Memberships.NeedsCompaction)
+        {
+            if (receiver.RebuildTarget is { } target && receiver.Memberships.IsJoined(target))
+            {
+                ReportSocketOperation(target, null, "rebuild", generation, 0, null, "membership cleanup and join");
+                receiver.RebuildTarget = null;
+                receiver.RebuildFailures = 0;
+                receiver.NextRebuild = default;
+            }
+            return receiver;
+        }
+        if (s_now() < receiver.NextRebuild) { return receiver; }
+
+        MdnsAddress rebuildTarget = unresolved ?? desired[0];
+        Receiver? candidate = null;
+        try
+        {
+            candidate = OpenReceiver(family);
+            Exception? error = null;
+            _ = candidate.Memberships.Reconcile(desired, (endpoint, _, operation, _, exception) =>
+            {
+                // Do not interrupt a healthy adapter or commit a replacement that did
+                // not fix the uncertain membership. Other isolated join failures remain retryable.
+                if (operation == "join" && exception is not null &&
+                    (endpoint.InterfaceIndex == rebuildTarget.InterfaceIndex || receiver.Memberships.IsJoined(endpoint)))
+                {
+                    error ??= exception;
+                }
+            });
+            if (error is not null) { throw error; }
+        }
+        catch (Exception exception) when (MdnsMemberships.IsSocketOperationException(exception))
+        {
+            candidate?.Socket.Dispose();
+            receiver.RebuildTarget = rebuildTarget;
+            receiver.RebuildFailures = Math.Min(7, receiver.RebuildFailures + 1);
+            receiver.NextRebuild = s_now().AddSeconds(10 * (1 << receiver.RebuildFailures));
+            ReportSocketOperation(rebuildTarget, null, "rebuild", generation, 0, exception);
+            return receiver;
+        }
+
+        receiver.Socket.Dispose();
+        StartReceiver(candidate);
+        foreach (MdnsAddress endpoint in desired.Where(candidate.Memberships.IsJoined).DistinctBy(x => x.InterfaceIndex))
+        {
+            ReportSocketOperation(endpoint, null, "join", candidate.Generation, 0, null, "receiver replacement");
+            ReportSocketOperation(endpoint, null, "leave", candidate.Generation, 0, null, "receiver replacement");
+            ReportSocketOperation(endpoint, null, "rebuild", candidate.Generation, 0, null, "receiver replacement");
+            ReportSocketOperation(endpoint, null, "receive", candidate.Generation, 0, null, "receiver replacement");
+        }
+        return candidate;
+    }
+
+    private static void ReportSocketOperation(MdnsAddress endpoint, MdnsAddress? other, string operation,
+        long generation, int references, Exception? exception, string? recovery = null)
+    {
+        MdnsRegistration[] registrations = [.. s_registrations.Where(r => Select(s_available, r.Scope)
+            .Any(address => string.Equals(address.InterfaceId, endpoint.InterfaceId, StringComparison.OrdinalIgnoreCase) &&
+                address.Address.AddressFamily == endpoint.Address.AddressFamily))];
+        ILogger? logger = registrations.FirstOrDefault()?.Logger ?? s_browsers.FirstOrDefault()?.Logger ??
+            s_registrations.FirstOrDefault()?.Logger;
+        if (logger is null) { return; }
+        bool leaving = operation == "leave";
+        MdnsIncidentContext context = new(endpoint.InterfaceId, endpoint.Address.AddressFamily, operation,
+            endpoint.InterfaceIndex, leaving ? endpoint.Address : other?.Address,
+            leaving ? other?.Address : endpoint.Address, endpoint.Group, generation, references,
+            registrations.Length == 0 && s_browsers.Count == 0 ? null :
+                $"{registrations.Length} registration(s), {s_browsers.Count} browser(s)");
+        if (exception is null) { s_incidents.Recovered(logger, context, recovery ?? operation); }
+        else { s_incidents.Failure(logger, context, exception); }
     }
 
     private static void ReconcileLocked()
@@ -354,7 +470,7 @@ internal static class MdnsRuntime
         }
 
         EnsureReceiversLocked();
-        List<MdnsAddress> available = EnumerateAddresses();
+        MdnsAddress[] available = s_available = [.. EnumerateAddresses()];
         Dictionary<MdnsRegistration, Dictionary<string, ImmutableArray<DnsRecord>>> next = [];
         foreach (MdnsRegistration registration in s_registrations)
         {
@@ -364,6 +480,7 @@ internal static class MdnsRuntime
                     [.. group.Select(x => x.Address)]), StringComparer.OrdinalIgnoreCase);
             if (selected.Length == 0)
             {
+                registration.InterfaceProblem = null;
                 registration.Failure = "Selected mDNS interface or address is unavailable.";
                 registration.Records = [];
                 registration.Active = false;
@@ -402,53 +519,77 @@ internal static class MdnsRuntime
                 }
             }
         }
-        foreach (string? old in s_channels.Keys.Except(desired.Select(x => x.Key)).ToArray())
+        bool useMembership = s_testAddresses is null || s_testMembership is not null;
+        Receiver? previous4 = s_receive4;
+        Receiver? previous6 = s_receive6;
+        if (useMembership)
         {
-            s_channels[old].Dispose(); _ = s_channels.Remove(old);
+            s_receive4 = ReconcileReceiver(s_receive4, AddressFamily.InterNetwork,
+                [.. desired.Where(x => x.Address.AddressFamily == AddressFamily.InterNetwork)]);
+            s_receive6 = ReconcileReceiver(s_receive6, AddressFamily.InterNetworkV6,
+                [.. desired.Where(x => x.Address.AddressFamily == AddressFamily.InterNetworkV6)]);
+        }
+
+        HashSet<string> eligible = [.. desired.Where(endpoint => !useMembership ||
+            GetReceiver(endpoint)?.Memberships.IsJoined(endpoint) == true).Select(endpoint => endpoint.Key)];
+        foreach (string old in s_channels.Keys.Where(key => !eligible.Contains(key)).ToArray())
+        {
+            s_channels[old].Dispose();
+            _ = s_channels.Remove(old);
         }
         foreach (MdnsRegistration registration in s_registrations.Where(r => !r.Active))
         {
             registration.Advertised.Clear();
         }
+
+        HashSet<string> renewed = [];
         foreach (MdnsAddress endpoint in desired)
         {
+            if (!eligible.Contains(endpoint.Key)) { continue; }
+            Receiver? receiver = GetReceiver(endpoint);
             if (s_channels.ContainsKey(endpoint.Key))
             {
+                if (!ReferenceEquals(receiver, endpoint.Address.AddressFamily == AddressFamily.InterNetwork
+                    ? previous4 : previous6))
+                {
+                    _ = renewed.Add(endpoint.Key);
+                }
                 continue;
             }
 
             try
             {
+                s_testBind?.Invoke(endpoint);
                 MdnsChannel channel = s_testSend is null
-                    ? new(endpoint, endpoint.Address.AddressFamily == AddressFamily.InterNetwork
-                        ? s_receive4 : s_receive6,
-                        (socket, token) => ReceiveLoop(socket, s_runtimeGeneration, token), s_stop!.Token)
+                    ? new(endpoint, (socket, token) => ReceiveLoop(socket, s_runtimeGeneration, token), s_stop!.Token)
                     : new(endpoint, s_testSend);
                 s_channels.Add(endpoint.Key, channel);
+                _ = renewed.Add(endpoint.Key);
                 Track(channel.ReceiveTask);
+                ReportSocketOperation(endpoint, null, "bind", receiver?.Generation ?? 0, 0, null);
             }
-            catch (Exception ex)
+            catch (Exception exception) when (MdnsMemberships.IsSocketOperationException(exception))
             {
-                foreach (MdnsRegistration registration in s_registrations.Where(r => Select(available, r.Scope).Any(x => x.Key == endpoint.Key)))
-                {
-                    if (ex is SocketException { SocketErrorCode: SocketError.AddressNotAvailable })
-                    {
-                        s_logAddressNotReadyForBind(registration.Logger, endpoint.Address, ex);
-                    }
-                    else
-                    {
-                        s_logInterfaceUnavailable(registration.Logger, endpoint.Address, ex);
-                    }
-                }
+                ReportSocketOperation(endpoint, null, "bind", receiver?.Generation ?? 0, 0, exception);
             }
         }
-        foreach (MdnsRegistration registration in s_registrations.Where(r => !r.Conflict && r.Failure is null))
+        foreach (MdnsRegistration registration in s_registrations)
         {
-            if (!s_channels.Values.Any(channel => ScopeIncludesChannel(registration.Scope, channel)))
+            UpdateInterfaceProblem(registration);
+            MdnsAddress[] usable = [.. Select(s_available, registration.Scope)
+                .Where(address => s_channels.ContainsKey(address.Key))];
+            next[registration] = usable.GroupBy(x => x.InterfaceId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => MdnsEngine.CreateRecords(registration.Publication,
+                    [.. group.Select(x => x.Address)]), StringComparer.OrdinalIgnoreCase);
+            if (!registration.Conflict && registration.Failure is null &&
+                usable.Length == 0)
             {
                 registration.Failure = "No usable mDNS socket is available for the selected scope.";
             }
         }
+        s_incidents.RetireExcept(
+            desired.Select(endpoint => (endpoint.InterfaceId, endpoint.Address.AddressFamily)).ToHashSet(),
+            desired.Select(endpoint => (endpoint.InterfaceId, endpoint.Address.AddressFamily, endpoint.Address)).ToHashSet());
         foreach (MdnsRegistration registration in s_registrations.Where(r => r.Active && !r.Disposed))
         {
             if (!HasLocalConflict(registration, true)) { continue; }
@@ -481,14 +622,12 @@ internal static class MdnsRuntime
             {
                 bool changed = !registration.Advertised.TryGetValue(interfaceId, out ImmutableArray<DnsRecord> old) ||
                     !SameRecords(old, records);
-                if (changed)
+                foreach (MdnsChannel channel in s_channels.Values.Where(c =>
+                    string.Equals(c.Address.InterfaceId, interfaceId, StringComparison.OrdinalIgnoreCase) &&
+                    ScopeIncludesChannel(registration.Scope, c) &&
+                    (changed || renewed.Contains(c.Address.Key) || c.SendProblem is not null)))
                 {
-                    foreach (MdnsChannel channel in s_channels.Values.Where(c =>
-                        string.Equals(c.Address.InterfaceId, interfaceId, StringComparison.OrdinalIgnoreCase) &&
-                        ScopeIncludesChannel(registration.Scope, c)))
-                    {
-                        SendMessage(channel, new DnsMessage { Flags = 0x8400, Answers = records }, null);
-                    }
+                    SendMessage(channel, new DnsMessage { Flags = 0x8400, Answers = records }, null);
                 }
             }
             registration.Advertised.Clear();
@@ -498,10 +637,31 @@ internal static class MdnsRuntime
             }
         }
 
+        foreach (MdnsRegistration registration in s_registrations.Where(r => r.Active && r.Failure is null))
+        {
+            if (!s_channels.Values.Any(channel => channel.SendProblem is null && ScopeIncludesChannel(registration.Scope, channel)))
+            {
+                registration.Failure = "No usable mDNS socket is available for the selected scope.";
+            }
+        }
+
         foreach (MdnsBrowseSubscription browser in s_browsers)
         {
             browser.Failure = s_channels.Count == 0 ? "No eligible mDNS network interface is available." : null;
         }
+    }
+
+    private static Receiver? GetReceiver(MdnsAddress endpoint) =>
+        endpoint.Address.AddressFamily == AddressFamily.InterNetwork ? s_receive4 : s_receive6;
+
+    private static void UpdateInterfaceProblem(MdnsRegistration registration)
+    {
+        string[] unavailable = [.. Select(s_available, registration.Scope)
+            .Where(endpoint => !s_channels.TryGetValue(endpoint.Key, out MdnsChannel? channel) ||
+                channel.SendProblem is not null || channel.ReceiveProblem || GetReceiver(endpoint)?.ReceiveProblem == true)
+            .Select(endpoint => endpoint.Address.ToString())];
+        registration.InterfaceProblem = unavailable.Length == 0 ? null :
+            $"mDNS socket unavailable on {string.Join(", ", unavailable)}.";
     }
 
     private static List<MdnsAddress> EnumerateAddresses()
@@ -545,7 +705,8 @@ internal static class MdnsRuntime
     }
 
     internal static IDisposable InstallTestTransport(IReadOnlyList<MdnsAddress> addresses,
-        Action<MdnsAddress, byte[], IPEndPoint?> send, Func<DateTimeOffset> now, Func<TimeSpan, Task> delay)
+        Action<MdnsAddress, byte[], IPEndPoint?> send, Func<DateTimeOffset> now, Func<TimeSpan, Task> delay,
+        Action<Socket, MdnsAddress, SocketOptionName>? membership = null, Action<MdnsAddress>? bind = null)
     {
         lock (s_gate)
         {
@@ -555,6 +716,8 @@ internal static class MdnsRuntime
             }
             s_testAddresses = addresses;
             s_testSend = send;
+            s_testMembership = membership;
+            s_testBind = bind;
             s_now = now;
             s_delay = delay;
             return new TestTransportLease();
@@ -573,6 +736,8 @@ internal static class MdnsRuntime
                 }
                 s_testAddresses = null;
                 s_testSend = null;
+                s_testMembership = null;
+                s_testBind = null;
                 s_now = () => DateTimeOffset.UtcNow;
                 s_delay = delay => Task.Delay(delay);
                 s_transmissions.Clear();
@@ -766,6 +931,7 @@ internal static class MdnsRuntime
     private static async Task ReceiveLoop(Socket socket, long generation, CancellationToken cancellationToken)
     {
         byte[] buffer = new byte[9000];
+        bool hadFailure = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -774,6 +940,12 @@ internal static class MdnsRuntime
                 SocketReceiveMessageFromResult received = await socket.ReceiveMessageFromAsync(buffer, SocketFlags.None,
                     new IPEndPoint(family == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0),
                     cancellationToken).ConfigureAwait(false);
+                if (hadFailure)
+                {
+                    ReportReceiveOperation(socket, null);
+                    hadFailure = false;
+                }
+
                 if (received.RemoteEndPoint is not IPEndPoint source ||
                     !DnsCodec.TryRead(buffer.AsSpan(0, received.ReceivedBytes), out DnsMessage? decoded))
                 {
@@ -783,7 +955,7 @@ internal static class MdnsRuntime
                 if (generation == Volatile.Read(ref s_runtimeGeneration))
                 {
                     Dispatch(decoded!, buffer.AsSpan(0, received.ReceivedBytes), received.PacketInformation.Interface,
-                        received.PacketInformation.Address, source);
+                        received.PacketInformation.Address, source, socket);
                 }
             }
             catch (OperationCanceledException) { break; }
@@ -792,39 +964,50 @@ internal static class MdnsRuntime
             catch (Exception) when (cancellationToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                ReportReceiveFailure(socket, ex);
+                hadFailure = true;
+                ReportReceiveOperation(socket, ex);
                 try { await Task.Delay(100, cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
         }
     }
 
-    private static void ReportReceiveFailure(Socket socket, Exception exception)
+    private static bool IsCurrentReceiveSocket(Socket socket) =>
+        ReferenceEquals(s_receive4?.Socket, socket) || ReferenceEquals(s_receive6?.Socket, socket) ||
+        s_channels.Values.Any(channel => channel.UsesSocket(socket));
+
+    private static void ReportReceiveOperation(Socket socket, Exception? exception)
     {
         lock (s_gate)
         {
-            foreach (MdnsRegistration registration in s_registrations)
+            if (!IsCurrentReceiveSocket(socket)) { return; }
+            Receiver? receiver = socket.AddressFamily == AddressFamily.InterNetwork ? s_receive4 : s_receive6;
+            if (ReferenceEquals(receiver?.Socket, socket))
             {
-                s_logReceiveFailure(registration.Logger, socket.AddressFamily, exception);
-                if (registration.Scope.NetworkInterfaceId is not null || registration.Scope.LocalAddress is not null)
+                receiver.ReceiveProblem = exception is not null;
+                foreach (MdnsAddress endpoint in s_channels.Values.Select(channel => channel.Address)
+                    .Where(endpoint => endpoint.Address.AddressFamily == socket.AddressFamily)
+                    .DistinctBy(endpoint => endpoint.InterfaceIndex))
                 {
-                    bool affected = s_channels.Values.Any(c => c.UsesSocket(socket) &&
-                        ScopeIncludesChannel(registration.Scope, c));
-                    if (affected)
-                    {
-                        registration.Failure = exception.Message;
-                    }
+                    ReportSocketOperation(endpoint, null, "receive", receiver.Generation, 0, exception);
                 }
             }
-            foreach (MdnsBrowseSubscription browser in s_browsers)
+            else
             {
-                s_logBrowseReceiveFailure(browser.Logger, socket.AddressFamily, exception);
+                MdnsChannel channel = s_channels.Values.First(c => c.UsesSocket(socket));
+                channel.ReceiveProblem = exception is not null;
+                ReportSocketOperation(channel.Address, null, "sender receive", receiver?.Generation ?? 0, 0, exception);
+            }
+
+            foreach (MdnsRegistration registration in s_registrations)
+            {
+                UpdateInterfaceProblem(registration);
             }
         }
     }
 
     private static void Dispatch(DnsMessage message, ReadOnlySpan<byte> datagram, int interfaceIndex,
-        IPAddress destination, IPEndPoint source)
+        IPAddress destination, IPEndPoint source, Socket? socket = null)
     {
         if ((message.Flags & 0x780f) != 0 || message.IsResponse && source.Port != 5353)
         {
@@ -835,6 +1018,7 @@ internal static class MdnsRuntime
         MdnsBrowseSubscription[] browsers;
         lock (s_gate)
         {
+            if (socket is not null && !IsCurrentReceiveSocket(socket)) { return; }
             List<MdnsAddress> available = EnumerateAddresses();
             bool ownPacket = IsOwnPacket(source, datagram, available.Select(address => address.Address), s_now());
             channels = [.. s_channels.Values.Where(c => c.Address.InterfaceIndex == interfaceIndex &&
@@ -887,6 +1071,10 @@ internal static class MdnsRuntime
             MdnsPacket packet = new(message, interfaceIndex, destination, source.Address);
             foreach (MdnsBrowseSubscription browser in browsers)
             {
+                lock (s_gate)
+                {
+                    if (browser.Disposed || socket is not null && !IsCurrentReceiveSocket(socket)) { continue; }
+                }
                 try { browser.Callback(packet); }
                 catch (Exception ex) { s_logBrowseCallbackFailure(browser.Logger, ex); }
                 QueryFollowups(browser, channels[0], message);
@@ -900,17 +1088,17 @@ internal static class MdnsRuntime
 
         foreach (MdnsChannel channel in channels)
         {
-            if (source.Port != 5353) { Respond(channel, message, source); continue; }
+            if (source.Port != 5353) { Respond(channel, message, source, socket); continue; }
             ImmutableArray<DnsQuestion> multicast = [.. message.Questions.Where(q => (q.Class & 0x8000) == 0)];
             ImmutableArray<DnsQuestion> unicast = [.. message.Questions.Where(q => (q.Class & 0x8000) != 0)];
             if (!multicast.IsEmpty)
             {
-                Respond(channel, message with { Questions = multicast }, source);
+                Respond(channel, message with { Questions = multicast }, source, socket);
             }
 
             if (!unicast.IsEmpty)
             {
-                Respond(channel, message with { Questions = unicast }, source);
+                Respond(channel, message with { Questions = unicast }, source, socket);
             }
         }
     }
@@ -952,18 +1140,21 @@ internal static class MdnsRuntime
         };
     }
 
-    private static void Respond(MdnsChannel channel, DnsMessage message, IPEndPoint source)
+    private static void Respond(MdnsChannel channel, DnsMessage message, IPEndPoint source, Socket? socket)
     {
         MdnsRegistration[] registrations;
+        DnsRecord[] owned;
+        long generation;
         lock (s_gate)
         {
-            registrations = [.. s_registrations.Where(r => r.Active && r.Failure is null &&
-            ScopeIncludesChannel(r.Scope, channel))];
+            if (!IsCurrentChannel(channel) || socket is not null && !IsCurrentReceiveSocket(socket)) { return; }
+            generation = s_generation;
+            registrations = [.. s_registrations.Where(r => r.Active && !r.Disposed && r.Failure is null &&
+                ScopeIncludesChannel(r.Scope, channel))];
+            owned = [.. registrations.SelectMany(registration => RecordsForInterface(registration, channel))];
         }
 
-        ImmutableArray<DnsRecord> records = MdnsEngine.Query(message,
-            registrations.SelectMany(r => RecordsForInterface(r, channel)),
-            source.Port == 5353);
+        ImmutableArray<DnsRecord> records = MdnsEngine.Query(message, owned, source.Port == 5353);
         if (records.IsEmpty)
         {
             return;
@@ -979,18 +1170,13 @@ internal static class MdnsRuntime
             Answers = legacy ? [.. records.Select(r => r with
                 { Ttl = Math.Min(r.Ttl, 10u), Class = r.BaseClass })] : records
         };
-        long generation;
-        lock (s_gate)
-        {
-            generation = s_generation;
-        }
-
         bool truncated = (message.Flags & 0x0200) != 0;
         if (unicast && !truncated)
         {
             lock (s_gate)
             {
-                if (s_generation == generation && registrations.All(r => r.Active && !r.Disposed))
+                if (s_generation == generation && (socket is null || IsCurrentReceiveSocket(socket)) &&
+                        registrations.All(r => r.Active && !r.Disposed))
                 {
                     SendMessage(channel, response, source);
                 }
@@ -1004,7 +1190,8 @@ internal static class MdnsRuntime
                     .ConfigureAwait(false);
                 lock (s_gate)
                 {
-                    if (s_generation == generation && registrations.All(r => r.Active && !r.Disposed))
+                    if (s_generation == generation && (socket is null || IsCurrentReceiveSocket(socket)) &&
+                        registrations.All(r => r.Active && !r.Disposed))
                     {
                         SendMessage(channel, response, unicast ? source : null);
                     }
@@ -1144,14 +1331,14 @@ internal static class MdnsRuntime
     }
 
     private static bool ScopeIncludesChannel(MdnsScope scope, MdnsChannel channel)
-        => Select(s_channels.Values.Select(c => c.Address), scope).Any(x => x.Key == channel.Address.Key);
+        => Select(s_available, scope).Any(x => x.Key == channel.Address.Key);
 
     private static ImmutableArray<DnsRecord> RecordsForInterface(MdnsRegistration registration,
         MdnsChannel channel)
     {
         // Cache-flush address records form one RRset per host on an interface.
-        IPAddress[] addresses = [.. Select(s_channels.Values.Select(c => c.Address), registration.Scope)
-            .Where(x => string.Equals(x.InterfaceId, channel.Address.InterfaceId,
+        IPAddress[] addresses = [.. Select(s_available, registration.Scope)
+            .Where(x => s_channels.ContainsKey(x.Key) && string.Equals(x.InterfaceId, channel.Address.InterfaceId,
                 StringComparison.OrdinalIgnoreCase))
             .Select(x => x.Address)];
         return MdnsEngine.CreateRecords(registration.Publication, addresses);
@@ -1207,8 +1394,24 @@ internal static class MdnsRuntime
             Transmission transmission;
             lock (s_gate)
             {
+                if (!IsCurrentChannel(channel)) { return; }
                 transmission = RecordTransmission(channel.Address.Address, bytes, s_now());
-                try { channel.Send(bytes, destination); }
+                try
+                {
+                    channel.Send(bytes, destination);
+                    if (!channel.HasSent || channel.SendProblem is not null)
+                    {
+                        channel.HasSent = true;
+                        channel.SendProblem = null;
+                        ReportSocketOperation(channel.Address, null, "send",
+                            GetReceiver(channel.Address)?.Generation ?? 0, 0, null);
+                        foreach (MdnsRegistration registration in s_registrations.Where(r =>
+                            ScopeIncludesChannel(r.Scope, channel)))
+                        {
+                            UpdateInterfaceProblem(registration);
+                        }
+                    }
+                }
                 catch
                 {
                     _ = s_transmissions.Remove(transmission);
@@ -1262,23 +1465,25 @@ internal static class MdnsRuntime
     private static bool SameSourceBytes(IPAddress left, IPAddress right) =>
         left.AddressFamily == right.AddressFamily && left.GetAddressBytes().AsSpan().SequenceEqual(right.GetAddressBytes());
 
+    private static bool IsCurrentChannel(MdnsChannel channel) =>
+        s_channels.TryGetValue(channel.Address.Key, out MdnsChannel? current) && ReferenceEquals(channel, current);
+
     private static void ReportSendFailure(MdnsChannel channel, Exception exception)
     {
         lock (s_gate)
         {
+            if (!IsCurrentChannel(channel)) { return; }
+            ReportSocketOperation(channel.Address, null, "send", GetReceiver(channel.Address)?.Generation ?? 0, 0, exception);
+            channel.SendProblem = exception.Message;
             foreach (MdnsRegistration registration in s_registrations.Where(r => !r.Disposed &&
                          ScopeIncludesChannel(r.Scope, channel)))
             {
-                s_logSendFailure(registration.Logger, channel.Address.Address, exception);
-                registration.SendFailures++;
-                if (registration.Scope.NetworkInterfaceId is not null || registration.Scope.LocalAddress is not null)
+                UpdateInterfaceProblem(registration);
+                if (!s_channels.Values.Any(c => c.SendProblem is null && ScopeIncludesChannel(registration.Scope, c)))
                 {
+                    registration.SendFailures++;
                     registration.Failure = exception.Message;
                 }
-            }
-            foreach (MdnsBrowseSubscription browser in s_browsers)
-            {
-                s_logBrowseSendFailure(browser.Logger, channel.Address.Address, exception);
             }
         }
     }
@@ -1286,33 +1491,30 @@ internal static class MdnsRuntime
 
 internal sealed record MdnsAddress(string InterfaceId, int InterfaceIndex, IPAddress Address)
 {
-    public string Key => $"{InterfaceId}|{Address}";
+    internal static IPAddress IPv4Group { get; } = IPAddress.Parse("224.0.0.251");
+    internal static IPAddress IPv6Group { get; } = IPAddress.Parse("ff02::fb");
+    internal IPAddress Group => Address.AddressFamily == AddressFamily.InterNetwork ? IPv4Group : IPv6Group;
+    public string Key => $"{InterfaceId}|{InterfaceIndex}|{Address}";
 }
 
 internal sealed class MdnsChannel : IDisposable
 {
-    private static readonly object s_membershipGate = new();
-    private static readonly Dictionary<(Socket Receiver, AddressFamily Family, int Index),
-        (int References, IPAddress LocalAddress)> s_memberships = [];
     private readonly Socket? _sender;
-    private readonly Socket? _receiver;
     private readonly CancellationTokenSource? _channelStop;
     private readonly Action<MdnsAddress, byte[], IPEndPoint?>? _testSend;
     private readonly object _sendGate = new();
-    private bool _hasMembership;
     private bool _disposed;
     public MdnsAddress Address { get; }
-    public IPAddress Group { get; }
+    public IPAddress Group => Address.Group;
+    internal bool HasSent { get; set; }
+    internal string? SendProblem { get; set; }
+    internal bool ReceiveProblem { get; set; }
     public Task ReceiveTask { get; }
-    public bool UsesSocket(Socket socket) => ReferenceEquals(socket, _sender) || ReferenceEquals(socket, _receiver);
+    public bool UsesSocket(Socket socket) => ReferenceEquals(socket, _sender);
 
-    public MdnsChannel(MdnsAddress address, Socket? receiver,
-        Func<Socket, CancellationToken, Task> receiveLoop, CancellationToken stop)
+    public MdnsChannel(MdnsAddress address, Func<Socket, CancellationToken, Task> receiveLoop, CancellationToken stop)
     {
         Address = address;
-        Group = address.Address.AddressFamily == AddressFamily.InterNetwork
-            ? IPAddress.Parse("224.0.0.251") : IPAddress.Parse("ff02::fb");
-        _receiver = receiver ?? throw new SocketException((int)SocketError.AddressNotAvailable);
         AddressFamily family = address.Address.AddressFamily;
         _sender = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
         try
@@ -1334,7 +1536,6 @@ internal sealed class MdnsChannel : IDisposable
                 _sender.DualMode = false;
                 _sender.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, address.InterfaceIndex);
             }
-            AcquireMembership();
             _sender.Bind(new IPEndPoint(address.Address, 5353));
             _channelStop = CancellationTokenSource.CreateLinkedTokenSource(stop);
             ReceiveTask = receiveLoop(_sender, _channelStop.Token);
@@ -1343,7 +1544,6 @@ internal sealed class MdnsChannel : IDisposable
         {
             _channelStop?.Dispose();
             _sender.Dispose();
-            ReleaseMembership();
             throw;
         }
     }
@@ -1351,91 +1551,8 @@ internal sealed class MdnsChannel : IDisposable
     internal MdnsChannel(MdnsAddress address, Action<MdnsAddress, byte[], IPEndPoint?> testSend)
     {
         Address = address;
-        Group = address.Address.AddressFamily == AddressFamily.InterNetwork
-            ? IPAddress.Parse("224.0.0.251") : IPAddress.Parse("ff02::fb");
         _testSend = testSend;
         ReceiveTask = Task.CompletedTask;
-    }
-
-    internal static int MembershipCount(Socket receiver, AddressFamily family, int index)
-    {
-        lock (s_membershipGate)
-        {
-            return s_memberships.TryGetValue((receiver, family, index), out (int References, IPAddress LocalAddress) state)
-                ? state.References : 0;
-        }
-    }
-
-    private void AcquireMembership()
-    {
-        (Socket Receiver, AddressFamily Family, int Index) key =
-            (_receiver!, Address.Address.AddressFamily, Address.InterfaceIndex);
-        lock (s_membershipGate)
-        {
-            if (s_memberships.TryGetValue(key, out (int References, IPAddress LocalAddress) existing))
-            {
-                s_memberships[key] = (existing.References + 1, existing.LocalAddress);
-            }
-            else
-            {
-                if (key.Item2 == AddressFamily.InterNetwork)
-                {
-                    _receiver!.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
-                        new MulticastOption(Group, Address.Address));
-                }
-                else
-                {
-                    _receiver!.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership,
-                        new IPv6MulticastOption(Group, Address.InterfaceIndex));
-                }
-
-                s_memberships.Add(key, (1, Address.Address));
-            }
-            _hasMembership = true;
-        }
-    }
-
-    private void ReleaseMembership()
-    {
-        if (!_hasMembership)
-        {
-            return;
-        }
-
-        (Socket Receiver, AddressFamily Family, int Index) key =
-            (_receiver!, Address.Address.AddressFamily, Address.InterfaceIndex);
-        lock (s_membershipGate)
-        {
-            if (!s_memberships.TryGetValue(key, out (int References, IPAddress LocalAddress) existing))
-            {
-                return;
-            }
-
-            if (existing.References > 1)
-            {
-                s_memberships[key] = (existing.References - 1, existing.LocalAddress);
-            }
-            else
-            {
-                _ = s_memberships.Remove(key);
-                try
-                {
-                    if (key.Item2 == AddressFamily.InterNetwork)
-                    {
-                        _receiver!.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.DropMembership,
-                            new MulticastOption(Group, existing.LocalAddress));
-                    }
-                    else
-                    {
-                        _receiver!.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.DropMembership,
-                            new IPv6MulticastOption(Group, Address.InterfaceIndex));
-                    }
-                }
-                catch (ObjectDisposedException) { }
-                catch (SocketException) { }
-            }
-            _hasMembership = false;
-        }
     }
 
     public void Send(byte[] bytes, IPEndPoint? destination)
@@ -1464,7 +1581,6 @@ internal sealed class MdnsChannel : IDisposable
         _disposed = true;
         _channelStop?.Cancel();
         _sender?.Dispose();
-        ReleaseMembership();
         _channelStop?.Dispose();
     }
 }

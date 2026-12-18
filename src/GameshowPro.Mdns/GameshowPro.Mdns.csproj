@@ -11,11 +11,10 @@
         <PackageId>GameshowPro.Mdns.Windows</PackageId>
       </PropertyGroup>
       <ItemGroup>
-        <PackageReference Include="GameshowPro.Common.Windows" Version="1.4.32" />
-        <!-- MahApps.Metro 2.4.11 requires ControlzEx below 6.0.0. -->
-        <PackageReference Include="ControlzEx" Version="5.0.2" />
+        <PackageReference Include="GameshowPro.Common.Windows" Version="1.7.4" />
+        <PackageReference Include="ControlzEx" Version="7.0.4" />
         <PackageReference Include="Microsoft.Xaml.Behaviors.Wpf" Version="1.1.161" />
-        <PackageReference Include="System.ServiceProcess.ServiceController" Version="11.0.0" />
+        <PackageReference Include="System.ServiceProcess.ServiceController" Version="11.0.1" />
       </ItemGroup>
     </When>
     <Otherwise>
@@ -29,7 +28,7 @@
         <Compile Remove="**\*.xaml.cs" />
       </ItemGroup>
       <ItemGroup>
-        <PackageReference Include="GameshowPro.Common" Version="1.4.32" />
+        <PackageReference Include="GameshowPro.Common" Version="1.7.4" />
       </ItemGroup>
     </Otherwise>
   </Choose>
@@ -55,9 +54,9 @@
   </ItemGroup>
 	<ItemGroup>
     <!-- Pin transitive dependencies from GameshowPro.Common without changing that package. -->
-    <PackageReference Include="MessagePack" Version="3.1.12" />
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
-    <PackageReference Include="Microsoft.NET.StringTools" Version="18.12.2" />
+    <PackageReference Include="MessagePack" Version="4.1.1" />
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
+    <PackageReference Include="Microsoft.NET.StringTools" Version="18.13.1" />
     <PackageReference Include="Nerdbank.GitVersioning" Version="3.10.94">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

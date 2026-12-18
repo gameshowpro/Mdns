@@ -330,13 +330,22 @@ public sealed class MdnsRuntimeTests
         receiver.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastLoopback, true);
         receiver.Bind(new IPEndPoint(IPAddress.IPv6Any, 5353));
         using CancellationTokenSource stop = new();
-        using MdnsChannel first = new(new MdnsAddress(selected.Nic.Id, index,
-            selected.Addresses[0]), receiver, (_, _) => Task.CompletedTask, stop.Token);
-        using MdnsChannel second = new(new MdnsAddress(selected.Nic.Id, index,
-            selected.Addresses[1]), receiver, (_, _) => Task.CompletedTask, stop.Token);
-        Assert.Equal(2, MdnsChannel.MembershipCount(receiver, AddressFamily.InterNetworkV6, index));
+        MdnsAddress firstAddress = new(selected.Nic.Id, index, selected.Addresses[0]);
+        MdnsAddress secondAddress = new(selected.Nic.Id, index, selected.Addresses[1]);
+        List<SocketOptionName> operations = [];
+        MdnsMemberships memberships = new(true, (endpoint, operation) =>
+        {
+            MdnsMemberships.SetSocketMembership(receiver, endpoint, operation, true);
+            operations.Add(operation);
+        });
+        static void Report(MdnsAddress _, MdnsAddress? __, string ___, int ____, Exception? exception)
+            => Assert.Null(exception);
+        Assert.Null(memberships.Reconcile([firstAddress, secondAddress], Report));
+        using MdnsChannel first = new(firstAddress, (_, _) => Task.CompletedTask, stop.Token);
+        using MdnsChannel second = new(secondAddress, (_, _) => Task.CompletedTask, stop.Token);
         first.Dispose();
-        Assert.Equal(1, MdnsChannel.MembershipCount(receiver, AddressFamily.InterNetworkV6, index));
+        Assert.Null(memberships.Reconcile([secondAddress], Report));
+        Assert.Equal([SocketOptionName.AddMembership], operations);
         byte[] marker = Guid.NewGuid().ToByteArray();
         second.Send(marker, null);
         byte[] buffer = new byte[9000];
@@ -354,7 +363,8 @@ public sealed class MdnsRuntimeTests
             break;
         }
         second.Dispose();
-        Assert.Equal(0, MdnsChannel.MembershipCount(receiver, AddressFamily.InterNetworkV6, index));
+        Assert.Null(memberships.Reconcile([], Report));
+        Assert.Equal([SocketOptionName.AddMembership, SocketOptionName.DropMembership], operations);
     }
 
     [Fact]
@@ -375,7 +385,7 @@ public sealed class MdnsRuntimeTests
         receiver.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         receiver.Bind(new IPEndPoint(IPAddress.Any, 5353));
         using CancellationTokenSource runtimeStop = new();
-        using MdnsChannel channel = new(new MdnsAddress(loopback.Nic.Id, index, loopback.Address), receiver,
+        using MdnsChannel channel = new(new MdnsAddress(loopback.Nic.Id, index, loopback.Address),
             async (_, token) =>
             {
                 try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
